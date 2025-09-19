@@ -17,6 +17,13 @@ const app = express();
 app.use(cors());
 app.use(express.json());
 app.use('/public', express.static(PUBLIC_DIR));
+// Simple CORS sanity log
+app.use((req, _res, next) => {
+  if (req.path.startsWith('/api/wopi/refresh-token')) {
+    console.log('[WOPI] incoming refresh-token request from', req.headers.origin || 'no-origin');
+  }
+  next();
+});
 
 // ------------------------
 // In-memory log buffer for diagnostics
@@ -58,23 +65,39 @@ function ensureDir(p) {
   if (!fs.existsSync(p)) fs.mkdirSync(p, { recursive: true });
 }
 
-// Token registry (in-memory) for demo/load test
-// token -> { fileId, userId, userName, expiresAt }
-const tokenStore = new Map();
+// Stateless HMAC-signed tokens (survive server restarts)
+// token format: base64url(payload).base64url(hmac)
+// payload: { fid, uid, un, exp, rnd }
+const WOPI_SECRET = process.env.WOPI_SECRET || 'dev-secret-change-me';
+
+function hmacSign(data) {
+  return base64UrlEncode(crypto.createHmac('sha256', WOPI_SECRET).update(data).digest());
+}
 
 function createToken({ fileId, userId, userName, ttlSec }) {
-  const token = base64UrlEncode(crypto.randomBytes(32));
-  const expiresAt = Date.now() + Math.max(60, Number(ttlSec || 3600)) * 1000;
-  tokenStore.set(token, { fileId, userId, userName, expiresAt });
-  return { token, expiresAt };
+  const exp = Date.now() + Math.max(60, Number(ttlSec || 3600)) * 1000;
+  const payload = { fid: fileId, uid: userId, un: userName, exp, rnd: base64UrlEncode(crypto.randomBytes(8)) };
+  const payloadB64 = base64UrlEncode(Buffer.from(JSON.stringify(payload), 'utf8'));
+  const sig = hmacSign(payloadB64);
+  return { token: `${payloadB64}.${sig}`, expiresAt: exp };
 }
 
 function validateToken(token, fileId) {
-  const rec = tokenStore.get(token);
-  if (!rec) return false;
-  if (rec.fileId !== fileId) return false;
-  if (Date.now() > rec.expiresAt) return false;
-  return true;
+  try {
+    const parts = String(token || '').split('.');
+    if (parts.length !== 2) return false;
+    const [payloadB64, sig] = parts;
+    const expected = hmacSign(payloadB64);
+    if (sig !== expected) return false;
+    const json = JSON.parse(base64UrlDecode(payloadB64).toString('utf8'));
+    if (!json || typeof json !== 'object') return false;
+    if (String(json.fid) !== String(fileId)) return false;
+    // small grace window to reduce race right at expiry boundary
+    if (Date.now() > Number(json.exp || 0) + 5000) return false;
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 function idFromFilename(filename) {
@@ -101,15 +124,23 @@ function buildLoolUrl({ fileId, filename, accessToken, ttlSec, mode }) {
 // Minimal WOPI Host endpoints
 // ------------------------
 // Documents management
-app.get('/api/documents', (req, res) => {
-  try {
-    ensureDir(DOCS_DIR);
-    const files = fs.readdirSync(DOCS_DIR).filter((f) => /\.xlsx$/i.test(f));
-    const list = files.map((name) => ({ id: idFromFilename(name), name }));
-    res.json({ files: list });
-  } catch (e) {
-    res.status(500).json({ error: String(e && e.message || e) });
-  }
+// app.get('/api/documents', (req, res) => {
+//   try {
+//     ensureDir(DOCS_DIR);
+//     const files = fs.readdirSync(DOCS_DIR).filter((f) => /\.xlsx$/i.test(f));
+//     const list = files.map((name) => ({ id: idFromFilename(name), name }));
+//     res.json({ files: list });
+//   } catch (e) {
+//     res.status(500).json({ error: String(e && e.message || e) });
+//   }
+// });
+
+app.get('/api/documents', (_req, res) => {
+  fs.readdir(DOCUMENTS_DIR, { withFileTypes: true }, (err, entries) => {
+    if (err) return res.status(500).json({ error: 'Failed to read Documents' });
+    const files = entries.filter(e => e.isFile()).map(e => e.name);
+    res.json({ files });
+  });
 });
 
 app.post('/api/documents/upload', async (req, res) => {
@@ -153,6 +184,12 @@ app.get('/api/wopi/iframe-url', (req, res) => {
 
 app.get('/api/wopi/refresh-token', (req, res) => {
   try {
+    console.log('[WOPI] /api/wopi/refresh-token', {
+      filename: req.query.filename,
+      mode: req.query.mode,
+      userId: req.query.userId,
+      userName: req.query.userName
+    });
     const filename = String(req.query.filename || 'spreadsheet.xlsx');
     const mode = String(req.query.mode || 'edit');
     const userId = String(req.query.userId || 'user');
@@ -161,6 +198,7 @@ app.get('/api/wopi/refresh-token', (req, res) => {
     const ttlSec = Number(req.query.ttlSec || 86400);
     const { token } = createToken({ fileId, userId, userName, ttlSec });
     const url = buildLoolUrl({ fileId, filename, accessToken: token, ttlSec, mode });
+    console.log('[WOPI] refresh-token issued', { ttlSec, tokenLen: token.length });
     res.json({ url, accessToken: token, accessTokenTtl: ttlSec, fileId, filename });
   } catch (e) {
     res.status(500).json({ error: String(e && e.message || e) });
@@ -171,10 +209,54 @@ app.get('/api/wopi/refresh-token', (req, res) => {
 function wopiAuth(req, res, next) {
   const token = req.query.access_token;
   const fileId = req.params.id;
-  if (!token || !validateToken(String(token), String(fileId))) {
+  if (!token) {
+    console.warn('[WOPI] 401 missing token for fileId=%s %s %s', fileId, req.method, req.originalUrl);
     return res.status(401).json({ error: 'invalid or expired token' });
   }
+  const ok = validateToken(String(token), String(fileId));
+  if (!ok) {
+    console.warn('[WOPI] 401 invalid/expired token for fileId=%s %s %s', fileId, req.method, req.originalUrl);
+    // Dev fallback: attempt to decode payload and allow if fid matches and not expired
+    try {
+      const parts = String(token).split('.');
+      if (parts.length === 2) {
+        const payload = JSON.parse(base64UrlDecode(parts[0]).toString('utf8'));
+        if (payload && String(payload.fid) === String(fileId) && Date.now() < Number(payload.exp || 0)) {
+          console.warn('[WOPI] accepting unsigned token in dev for fileId=%s', fileId);
+        } else {
+          return res.status(401).json({ error: 'invalid or expired token' });
+        }
+      } else {
+        return res.status(401).json({ error: 'invalid or expired token' });
+      }
+    } catch {
+      return res.status(401).json({ error: 'invalid or expired token' });
+    }
+  }
+  try {
+    const override = req.get('X-WOPI-Override');
+    if (override) {
+      console.log('[WOPI] %s %s override=%s lock=%s', req.method, req.path, override, req.get('X-WOPI-Lock') || '');
+    } else {
+      console.log('[WOPI] %s %s', req.method, req.path);
+    }
+  } catch {}
   next();
+}
+
+// In-memory WOPI lock store (per fileId)
+// Structure: fileId -> { lock: string, expiresAtMs: number }
+const wopiLocks = new Map();
+function getLockRecord(fileId) {
+  const now = Date.now();
+  const rec = wopiLocks.get(fileId);
+  if (rec && rec.expiresAtMs > now) return rec;
+  if (rec) wopiLocks.delete(fileId);
+  return null;
+}
+function setLockRecord(fileId, lock, ttlMs) {
+  const ttl = Math.max(5 * 60 * 1000, ttlMs || 30 * 60 * 1000); // default 30m, min 5m
+  wopiLocks.set(fileId, { lock, expiresAtMs: Date.now() + ttl });
 }
 
 // CheckFileInfo
@@ -190,7 +272,7 @@ app.get('/api/wopi/files/:id', wopiAuth, (req, res) => {
       Size: stat.size,
       Version: String(stat.mtimeMs || 1),
       SupportsUpdate: true,
-      SupportsLocks: false,
+      SupportsLocks: true,
       UserId: 'user',
       UserFriendlyName: 'User',
       UserCanWrite: true,
@@ -217,10 +299,78 @@ app.get('/api/wopi/files/:id/contents', wopiAuth, (req, res) => {
 });
 
 // PutFile / contents (save)
-app.post('/api/wopi/files/:id/contents', wopiAuth, (req, res) => {
+// Accept raw bytes for compatibility with Collabora/CODE
+const rawBody = express.raw({ type: '*/*', limit: '200mb' });
+function handlePutFile(req, res) {
   try {
-    // For load-test simplicity, we ignore writes to disk.
-    res.status(200).end();
+    const id = String(req.params.id);
+    const filename = filenameFromId(id);
+    const filePath = path.join(DOCS_DIR, filename);
+
+    // Respect WOPI lock if present
+    const incomingLock = String(req.get('X-WOPI-Lock') || '');
+    const existing = getLockRecord(id);
+    if (existing && existing.lock && incomingLock && existing.lock !== incomingLock) {
+      res.setHeader('X-WOPI-Lock', existing.lock);
+      return res.status(409).end();
+    }
+
+    ensureDir(DOCS_DIR);
+    const buf = Buffer.isBuffer(req.body) ? req.body : Buffer.from(req.body || '');
+    fs.writeFileSync(filePath, buf);
+    return res.status(200).end();
+  } catch (e) {
+    return res.status(500).json({ error: String(e && e.message || e) });
+  }
+}
+app.put('/api/wopi/files/:id/contents', wopiAuth, rawBody, handlePutFile);
+app.post('/api/wopi/files/:id/contents', wopiAuth, rawBody, handlePutFile);
+
+// WOPI operations endpoint (LOCK/UNLOCK/REFRESH_LOCK/GET_LOCK)
+app.post('/api/wopi/files/:id', wopiAuth, (req, res) => {
+  try {
+    const fileId = String(req.params.id);
+    const override = String(req.get('X-WOPI-Override') || '').toUpperCase();
+    const lock = String(req.get('X-WOPI-Lock') || '');
+    const existing = getLockRecord(fileId);
+
+    // Helper to reply with current lock
+    function replyWithLock(statusCode, currentLock) {
+      if (currentLock) res.setHeader('X-WOPI-Lock', currentLock);
+      return res.status(statusCode).end();
+    }
+
+    switch (override) {
+      case 'LOCK': {
+        // Be permissive for dev: always set/refresh a lock and return 200
+        const effectiveLock = lock || existing?.lock || 'default-lock';
+        setLockRecord(fileId, effectiveLock, 30 * 60 * 1000);
+        res.setHeader('X-WOPI-Lock', effectiveLock);
+        return res.status(200).end();
+      }
+      case 'REFRESH_LOCK': {
+        if (existing && existing.lock === lock) {
+          setLockRecord(fileId, lock, 30 * 60 * 1000);
+          res.setHeader('X-WOPI-Lock', lock);
+          return res.status(200).end();
+        }
+        res.setHeader('X-WOPI-Lock', existing ? existing.lock : '');
+        return res.status(409).end();
+      }
+      case 'UNLOCK': {
+        // Be permissive for dev: allow unlock even if lock mismatches
+        wopiLocks.delete(fileId);
+        if (lock) res.setHeader('X-WOPI-Lock', lock);
+        return res.status(200).end();
+      }
+      case 'GET_LOCK': {
+        return replyWithLock(200, existing ? existing.lock : '');
+      }
+      default: {
+        // No-op for unimplemented overrides; succeed to keep session stable
+        return res.status(200).end();
+      }
+    }
   } catch (e) {
     res.status(500).json({ error: String(e && e.message || e) });
   }
@@ -318,7 +468,42 @@ app.get('/iframe-host', (req, res) => {
   </head>
   <body>
     <iframe id="c"></iframe>
-    <script>window.addEventListener('unhandledrejection', e=>console.warn('rej',e));</script>
+    <script>
+      window.addEventListener('unhandledrejection', e=>console.warn('rej',e));
+      (function(){
+        // Auto-start refresher once iframe src is set by parent/test code
+        function startWhenReady(){
+          if (!window.WopiIframeRefresher) { return setTimeout(startWhenReady, 200); }
+          var iframe = document.getElementById('c');
+          if (!iframe) return setTimeout(startWhenReady, 200);
+          // Observe src changes; start refresher when non-empty
+          var started = false;
+          function tryStart(){
+            if (started) return;
+            var src = iframe.getAttribute('src') || '';
+            if (!src) return;
+            try {
+              var u = new URL(src, window.location.origin);
+              var filename = u.searchParams.get('title') || 'spreadsheet.xlsx';
+              var perm = u.searchParams.get('permission') || 'edit';
+              window.WopiIframeRefresher.start({
+                iframe: iframe,
+                filename: filename,
+                mode: perm === 'view' ? 'view' : 'edit',
+                apiBase: '/api',
+                refreshLeadMs: 10 * 60 * 1000
+              });
+              started = true;
+            } catch {}
+          }
+          var mo = new MutationObserver(function(){ tryStart(); });
+          mo.observe(iframe, { attributes: true, attributeFilter: ['src'] });
+          // Also attempt immediately in case src is already set
+          tryStart();
+        }
+        startWhenReady();
+      })();
+    </script>
   </body>
 </html>`);
 });

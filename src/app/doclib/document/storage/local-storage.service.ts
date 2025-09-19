@@ -1,8 +1,9 @@
 import { Injectable } from '@angular/core';
-import { HttpClient } from '@angular/common/http';
+import { HttpClient, HttpErrorResponse } from '@angular/common/http';
 import { BehaviorSubject, Observable } from 'rxjs';
 import { LocalStorageFile, LocalStorageFolder, StorageHierarchy, FileMetadata } from './storage.model';
 import { environment } from '../../../../environments/environment';
+import { AuthService } from '../../auth/services/auth.service';
 
 const STORAGE_KEY = 'doclib_storage';
 
@@ -13,7 +14,7 @@ export class LocalStorageService {
   private storageHierarchy: StorageHierarchy;
   private hierarchySubject: BehaviorSubject<StorageHierarchy>;
 
-  constructor(private http: HttpClient) {
+  constructor(private http: HttpClient, private authService: AuthService) {
     const loadedHierarchy = this.loadFromStorage();
     const hierarchy = loadedHierarchy || this.createInitialHierarchy();
     this.storageHierarchy = hierarchy;
@@ -193,11 +194,54 @@ export class LocalStorageService {
 
       for (const name of files) {
         try {
+          if (typeof name !== 'string' || !name) {
+            continue;
+          }
           const idUrl = this.base64UrlEncode(name);
+
+          // Mint a short-lived WOPI token for this filename (no file creation)
+          const token = await this.getWopiAccessToken(name).catch(() => null);
+          if (!token) {
+            // Skip if token cannot be minted
+            continue;
+          }
+
           // 2) Fetch metadata (size, last modified)
-          const info: any = await this.http.get(`${environment.apiUrl}/wopi/files/${idUrl}`).toPromise();
+          const info: any = await this.http
+            .get(`${environment.apiUrl}/wopi/files/${idUrl}?access_token=${encodeURIComponent(token)}`)
+            .toPromise()
+            .catch(async (err) => {
+              // If token expired, refresh once and retry
+              if ((err as HttpErrorResponse)?.status === 401) {
+                const refreshed = await this.getWopiAccessToken(name).catch(() => null);
+                if (!refreshed) throw err;
+                return await this.http
+                  .get(`${environment.apiUrl}/wopi/files/${idUrl}?access_token=${encodeURIComponent(refreshed)}`)
+                  .toPromise();
+              }
+              throw err;
+            });
+
           // 3) Fetch bytes and convert to data URL
-          const arrayBuffer = await this.http.get(`${environment.apiUrl}/wopi/files/${idUrl}/contents`, { responseType: 'arraybuffer' }).toPromise();
+          const arrayBuffer = await this.http
+            .get(
+              `${environment.apiUrl}/wopi/files/${idUrl}/contents?access_token=${encodeURIComponent(token)}`,
+              { responseType: 'arraybuffer' }
+            )
+            .toPromise()
+            .catch(async (err) => {
+              if ((err as HttpErrorResponse)?.status === 401) {
+                const refreshed = await this.getWopiAccessToken(name).catch(() => null);
+                if (!refreshed) throw err;
+                return await this.http
+                  .get(
+                    `${environment.apiUrl}/wopi/files/${idUrl}/contents?access_token=${encodeURIComponent(refreshed)}`,
+                    { responseType: 'arraybuffer' }
+                  )
+                  .toPromise();
+              }
+              throw err;
+            });
           const mime = this.inferMimeType(name);
           const dataUrl = await this.blobToDataURL(new Blob([arrayBuffer as ArrayBuffer], { type: mime }));
 
@@ -240,6 +284,15 @@ export class LocalStorageService {
     } catch {
       // ignore seeding errors
     }
+  }
+
+  private async getWopiAccessToken(filename: string): Promise<string> {
+    const authUser = this.authService.getAuthUser();
+    const userId = encodeURIComponent(authUser?.id || 'currentUser');
+    const userName = encodeURIComponent(authUser?.fullName || 'Current User');
+    const url = `${environment.apiUrl}/wopi/refresh-token?filename=${encodeURIComponent(filename)}&mode=view&userId=${userId}&userName=${userName}`;
+    const resp: any = await this.http.get(url).toPromise();
+    return String(resp?.accessToken || resp?.access_token || '');
   }
 
   private findFileByNameInFolder(folderId: string, name: string): LocalStorageFile | null {

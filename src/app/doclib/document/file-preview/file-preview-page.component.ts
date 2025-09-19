@@ -1,4 +1,4 @@
-import { Component, OnInit } from '@angular/core';
+import { Component, OnInit, ViewChild, ElementRef } from '@angular/core';
 import { CommonModule } from '@angular/common';
 import { ActivatedRoute, Router } from '@angular/router';
 import { HttpClient } from '@angular/common/http';
@@ -25,7 +25,8 @@ import { UserRole } from '../../auth/user-management/user.service';
       </div>
 
       <div *ngIf="file" class="content" [ngSwitch]="viewMode">
-        <iframe *ngSwitchCase="'collabora'" [src]="collaboraUrl" style="border:0; width:100%; height:80vh" (load)="onIframeLoad($event)"></iframe>
+        <div *ngIf="showRefreshBanner" class="refresh-banner">{{ refreshBannerText }}</div>
+        <iframe #collaboraFrame *ngSwitchCase="'collabora'" [src]="collaboraUrl" style="border:0; width:100%; height:80vh" (load)="onIframeLoad($event)"></iframe>
 
         <iframe *ngSwitchCase="'excalidraw'" [src]="excalidrawUrl" style="border:0; width:100%; height:80vh"></iframe>
 
@@ -51,6 +52,7 @@ import { UserRole } from '../../auth/user-management/user.service';
     .header { display: flex; align-items: center; gap: 12px; }
     .header h2 { margin: 0; }
     .content { border: 1px solid #eee; border-radius: 4px; padding: 12px; }
+    .refresh-banner { background: #fffbe6; color: #6b5d00; border: 1px solid #ffe58f; padding: 6px 10px; border-radius: 4px; margin-bottom: 8px; font-size: 13px; }
     .markdown { width: 100%; overflow: auto; }
     .text { white-space: pre-wrap; font-family: monospace; }
     .not-found, .unsupported { color: #666; }
@@ -69,6 +71,13 @@ export class FilePreviewPageComponent implements OnInit {
   safeImageUrl: SafeUrl | null = null;
   safeMediaUrl: SafeUrl | null = null;
   safeResourceUrl: SafeResourceUrl | null = null;
+  @ViewChild('collaboraFrame') collaboraFrame?: ElementRef<HTMLIFrameElement>;
+
+  // Subtle UX for session refresh lifecycle
+  showRefreshBanner = false;
+  refreshBannerText = '';
+  private refreshBannerTimer: any = null;
+  private wopiRefreshHandler?: (ev: any) => void;
 
   constructor(
     private route: ActivatedRoute,
@@ -80,6 +89,22 @@ export class FilePreviewPageComponent implements OnInit {
   ) {}
 
   async ngOnInit() {
+    // Listen for refresh lifecycle events from refresher script
+    try {
+      this.wopiRefreshHandler = (ev: any) => {
+        const name = ev && ev.detail && ev.detail.name;
+        if (name === 'start') {
+          this.setBanner('Refreshing session, please wait...');
+        } else if (name === 'done') {
+          this.setBanner('Session refreshed');
+          if (this.refreshBannerTimer) clearTimeout(this.refreshBannerTimer);
+          this.refreshBannerTimer = setTimeout(() => this.hideBanner(), 1500);
+        } else if (name === 'error') {
+          this.setBanner('Refresh failed, retrying...');
+        }
+      };
+      window.addEventListener('wopi-refresh', this.wopiRefreshHandler as any);
+    } catch {}
     const id = this.route.snapshot.paramMap.get('id');
     if (!id) {
       this.loaded = true;
@@ -107,13 +132,52 @@ export class FilePreviewPageComponent implements OnInit {
       const url = `${environment.apiUrl}/wopi/iframe-url?filename=${encodeURIComponent(this.file.name)}&mode=${mode}&userId=${userId}&userName=${userName}`;
       // const url = `${environment.apiUrl}/wopi/launch?filename=${encodeURIComponent(this.file.name)}&mode=${mode}&userId=${userId}&userName=${userName}`
       try {
-        const resp = await this.http.get<{ url: string }>(url).toPromise();
+        const resp = await this.http.get<{ url: string, accessTokenTtl?: number }>(url).toPromise();
         const iframeUrl = resp?.url || '';
-        console.log('Collabora iframe URL:', iframeUrl);
+        console.log('[WOPI] Collabora iframe URL:', iframeUrl);
 
         this.collaboraUrl = this.sanitizer.bypassSecurityTrustResourceUrl(iframeUrl);
-        // Start background sync so localStorage mirrors backend edits
-        this.startWopiSync();
+        // Skip WOPI polling for office docs; Collabora handles sync
+        // Start token refresher: ensure script is present in dev/prod and then start
+        try {
+          console.log('[WOPI] Ensuring refresher script is loaded...');
+          await this.ensureWopiRefresherLoaded();
+          const startRefresher = () => {
+            try {
+              const win = window as any;
+              const frame = this.collaboraFrame?.nativeElement || document.querySelector('iframe');
+              if (!win || !win.WopiIframeRefresher) {
+                console.warn('[WOPI] Refresher not yet available; retrying shortly');
+                setTimeout(startRefresher, 1000);
+                return;
+              }
+              if ((win as any).__wopiRefresherStarted__) {
+                return; // avoid duplicate starters
+              }
+              if (!frame) {
+                console.warn('[WOPI] No iframe element found to attach refresher; retrying');
+                setTimeout(startRefresher, 500);
+                return;
+              }
+              console.log('[WOPI] Starting WopiIframeRefresher in component');
+              const authUser2 = this.authService.getAuthUser();
+              const userId2 = encodeURIComponent(authUser2?.id || 'currentUser');
+              const userName2 = encodeURIComponent(authUser2?.fullName || 'Current User');
+              const isViewer2 = this.authService.hasRole(UserRole.VIEWER);
+              win.WopiIframeRefresher.start({
+                iframe: frame,
+                filename: this.file!.name,
+                userId: userId2,
+                userName: userName2,
+                mode: isViewer2 ? 'view' : 'edit',
+                apiBase: environment.apiUrl,
+                refreshLeadMs: 10 * 60 * 1000
+              });
+              (win as any).__wopiRefresherStarted__ = true;
+            } catch {}
+          };
+          startRefresher();
+        } catch {}
       } catch {
         this.viewMode = 'unsupported';
       }
@@ -184,6 +248,7 @@ export class FilePreviewPageComponent implements OnInit {
       if (!iframe || !iframe.contentWindow) {
         return;
       }
+      console.log('[WOPI] iframe load event fired');
       // Attempt cross-origin safe operations; will no-op if blocked
       const win = iframe.contentWindow as Window;
       const mod = await import('../../shared/collabora-helper');
@@ -202,6 +267,13 @@ export class FilePreviewPageComponent implements OnInit {
     if (this.syncTimer) {
       clearInterval(this.syncTimer);
       this.syncTimer = null;
+    }
+    try {
+      if (this.wopiRefreshHandler) window.removeEventListener('wopi-refresh', this.wopiRefreshHandler as any);
+    } catch {}
+    if (this.refreshBannerTimer) {
+      clearTimeout(this.refreshBannerTimer);
+      this.refreshBannerTimer = null;
     }
   }
 
@@ -237,6 +309,49 @@ export class FilePreviewPageComponent implements OnInit {
   private base64UrlEncode(input: string): string {
     const base64 = btoa(unescape(encodeURIComponent(input)));
     return base64.replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/g, '');
+  }
+
+  private getApiRoot(): string {
+    try {
+      const url = String(environment.apiUrl || '/api');
+      return url.replace(/\/?api\/?$/, '');
+    } catch {
+      return '';
+    }
+  }
+
+  private ensureWopiRefresherLoaded(): Promise<void> {
+    return new Promise((resolve) => {
+      try {
+        const w: any = window as any;
+        if (w && w.WopiIframeRefresher) return resolve();
+        const existing = document.querySelector('script[data-wopi-refresher]') as HTMLScriptElement | null;
+        if (existing) {
+          existing.addEventListener('load', () => resolve());
+          existing.addEventListener('error', () => resolve());
+          return;
+        }
+        const s = document.createElement('script');
+        s.setAttribute('data-wopi-refresher', '1');
+        s.async = true;
+        const root = this.getApiRoot();
+        s.src = (root || '') + '/public/wopi-iframe-refresh.js';
+        s.onload = () => resolve();
+        s.onerror = () => resolve();
+        document.head.appendChild(s);
+      } catch {
+        resolve();
+      }
+    });
+  }
+
+  private setBanner(text: string) {
+    this.refreshBannerText = text;
+    this.showRefreshBanner = true;
+  }
+  private hideBanner() {
+    this.showRefreshBanner = false;
+    this.refreshBannerText = '';
   }
 }
 
