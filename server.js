@@ -6,6 +6,7 @@ const crypto = require('crypto');
 const os = require('os');
 const { spawn, fork } = require('child_process');
 const ExcelJS = require('exceljs');
+const jwt = require("jsonwebtoken");
 
 const PORT = process.env.PORT ? Number(process.env.PORT) : 3000;
 const DOCS_DIR = path.join(__dirname, 'Documents');
@@ -17,6 +18,7 @@ const app = express();
 app.use(cors());
 app.use(express.json());
 app.use('/public', express.static(PUBLIC_DIR));
+
 // Simple CORS sanity log
 app.use((req, _res, next) => {
   if (req.path.startsWith('/api/wopi/refresh-token')) {
@@ -45,9 +47,7 @@ console.log = (...args) => {
 // ------------------------
 function base64UrlEncode(buf) {
   return Buffer.from(buf).toString('base64').replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/g, '');
-
 }
-
 
 // ===== Excalidraw helpers & in-memory lock state =====
 const inMemoryLocks = new Map(); // key: fullPath, value: { token, expiresAtMs }
@@ -56,11 +56,13 @@ function getFullPathFromFileId(fileId) {
   const name = fileNameFromId(fileId);
   return path.join(DOCUMENTS_DIR, path.basename(name));
 }
+
 function base64UrlDecode(str) {
   str = str.replace(/-/g, '+').replace(/_/g, '/');
   while (str.length % 4) str += '=';
   return Buffer.from(str, 'base64');
 }
+
 function ensureDir(p) {
   if (!fs.existsSync(p)) fs.mkdirSync(p, { recursive: true });
 }
@@ -74,35 +76,83 @@ function hmacSign(data) {
   return base64UrlEncode(crypto.createHmac('sha256', WOPI_SECRET).update(data).digest());
 }
 
+// function createToken({ fileId, userId, userName, ttlSec }) {
+//   // const exp = Date.now() + Math.max(60, Number(ttlSec || 3600)) * 1000;
+//   const exp = Math.floor(Date.now() / 1000) + (12 * 60 * 60); 
+//   const payload = { fid: fileId, uid: userId, un: userName, exp, rnd: base64UrlEncode(crypto.randomBytes(8)) };
+//   // const payloadB64 = base64UrlEncode(Buffer.from(JSON.stringify(payload), 'utf8'));
+//   const token = jwt.sign(
+//     payload,
+//     "satish"
+//   );
+//   const sig = hmacSign(payloadB64);
+//   return { token: `${token}`, expiresAt: exp };
+// }
+
+
 function createToken({ fileId, userId, userName, ttlSec }) {
-  const exp = Date.now() + Math.max(60, Number(ttlSec || 3600)) * 1000;
-  const payload = { fid: fileId, uid: userId, un: userName, exp, rnd: base64UrlEncode(crypto.randomBytes(8)) };
-  const payloadB64 = base64UrlEncode(Buffer.from(JSON.stringify(payload), 'utf8'));
-  const sig = hmacSign(payloadB64);
-  return { token: `${payloadB64}.${sig}`, expiresAt: exp };
+  const exp = Math.floor(Date.now() / 1000) + (ttlSec || 12 * 60 * 60); // default 12h
+  const sid = base64UrlEncode(crypto.randomBytes(6));
+
+  const payload = {
+    fid: fileId,
+    uid: userId,
+    un: userName,
+    exp,
+    sid
+  };
+
+  const token = jwt.sign(payload, WOPI_SECRET); // use secret from env
+  console.log('[WOPI] issued token', { fid: fileId, uid: userId, un: userName, exp, sid });
+  return { token, expiresAt: exp };
 }
 
-function validateToken(token, fileId) {
+const CLOCK_SKEW_SEC = 30; // allow small skew
+
+function verifyTokenAndMatchFile(token, fileId) {
   try {
-    const parts = String(token || '').split('.');
-    if (parts.length !== 2) return false;
-    const [payloadB64, sig] = parts;
-    const expected = hmacSign(payloadB64);
-    if (sig !== expected) return false;
-    const json = JSON.parse(base64UrlDecode(payloadB64).toString('utf8'));
-    if (!json || typeof json !== 'object') return false;
-    if (String(json.fid) !== String(fileId)) return false;
-    // small grace window to reduce race right at expiry boundary
-    if (Date.now() > Number(json.exp || 0) + 5000) return false;
-    return true;
-  } catch {
-    return false;
+    const payload = jwt.verify(token, WOPI_SECRET, { clockTolerance: CLOCK_SKEW_SEC });
+    if (!payload || typeof payload !== 'object') {
+      return { ok: false, code: 'invalid_payload' };
+    }
+    if (String(payload.fid || '').trim() !== String(fileId || '').trim()) {
+      return { ok: false, code: 'file_mismatch', payload };
+    }
+    const now = Math.floor(Date.now() / 1000);
+    if (typeof payload.exp === 'number' && now > payload.exp + CLOCK_SKEW_SEC) {
+      return { ok: false, code: 'expired', payload };
+    }
+    return { ok: true, payload };
+  } catch (e) {
+    return { ok: false, code: 'bad_signature', error: e && e.message };
   }
 }
+
+
+
+
+// function validateToken(token, fileId) {
+//   try {
+//     const parts = String(token || '').split('.');
+//     if (parts.length !== 2) return false;
+//     const [payloadB64, sig] = parts;
+//     const expected = hmacSign(payloadB64);
+//     if (sig !== expected) return false;
+//     const json = JSON.parse(base64UrlDecode(payloadB64).toString('utf8'));
+//     if (!json || typeof json !== 'object') return false;
+//     if (String(json.fid) !== String(fileId)) return false;
+//     // small grace window to reduce race right at expiry boundary
+//     if (Date.now() > Number(json.exp || 0) + 5000) return false;
+//     return true;
+//   } catch {
+//     return false;
+//   }
+// }
 
 function idFromFilename(filename) {
   return base64UrlEncode(Buffer.from(filename, 'utf8'));
 }
+
 function filenameFromId(id) {
   return base64UrlDecode(id).toString('utf8');
 }
@@ -113,6 +163,7 @@ function buildLoolUrl({ fileId, filename, accessToken, ttlSec, mode }) {
   qs.set('WOPISrc', wopiSrc);
   qs.set('title', filename);
   qs.set('lang', 'en');
+  console.log("mode================", mode);
   if (mode === 'view') qs.set('permission', 'view'); else qs.set('permission', 'edit');
   qs.set('access_token', accessToken);
   qs.set('access_token_ttl', String(ttlSec));
@@ -123,18 +174,6 @@ function buildLoolUrl({ fileId, filename, accessToken, ttlSec, mode }) {
 // ------------------------
 // Minimal WOPI Host endpoints
 // ------------------------
-// Documents management
-// app.get('/api/documents', (req, res) => {
-//   try {
-//     ensureDir(DOCS_DIR);
-//     const files = fs.readdirSync(DOCS_DIR).filter((f) => /\.xlsx$/i.test(f));
-//     const list = files.map((name) => ({ id: idFromFilename(name), name }));
-//     res.json({ files: list });
-//   } catch (e) {
-//     res.status(500).json({ error: String(e && e.message || e) });
-//   }
-// });
-
 app.get('/api/documents', (_req, res) => {
   fs.readdir(DOCUMENTS_DIR, { withFileTypes: true }, (err, entries) => {
     if (err) return res.status(500).json({ error: 'Failed to read Documents' });
@@ -173,10 +212,13 @@ app.get('/api/wopi/iframe-url', (req, res) => {
       wb.xlsx.writeFile(filePath).catch(() => {});
     }
     const fileId = idFromFilename(filename);
-    const ttlSec = Number(req.query.ttlSec || 86400); // 24h
-    const { token } = createToken({ fileId, userId, userName, ttlSec });
-    const url = buildLoolUrl({ fileId, filename, accessToken: token, ttlSec, mode });
-    res.json({ url, accessToken: token, accessTokenTtl: ttlSec, fileId, filename });
+    const ttlSec = Math.max(60, Number(req.query.ttlSec || 86400)); // min 60s, default 24h
+    const { token, expiresAt } = createToken({ fileId, userId, userName, ttlSec });
+    const nowSec = Math.floor(Date.now() / 1000);
+    const effectiveTtl = Math.max(1, (expiresAt || (nowSec + ttlSec)) - nowSec);
+    
+    const url = buildLoolUrl({ fileId, filename, accessToken: token, ttlSec: effectiveTtl, mode });
+    res.json({ url, access_token: token, accessTokenTtl: effectiveTtl, fileId, filename,  access_token_ttl: effectiveTtl });
   } catch (e) {
     res.status(500).json({ error: String(e && e.message || e) });
   }
@@ -195,11 +237,13 @@ app.get('/api/wopi/refresh-token', (req, res) => {
     const userId = String(req.query.userId || 'user');
     const userName = String(req.query.userName || 'User');
     const fileId = idFromFilename(filename);
-    const ttlSec = Number(req.query.ttlSec || 86400);
-    const { token } = createToken({ fileId, userId, userName, ttlSec });
-    const url = buildLoolUrl({ fileId, filename, accessToken: token, ttlSec, mode });
-    console.log('[WOPI] refresh-token issued', { ttlSec, tokenLen: token.length });
-    res.json({ url, accessToken: token, accessTokenTtl: ttlSec, fileId, filename });
+    const ttlSec = Math.max(60, Number(req.query.ttlSec || 86400));
+    const { token, expiresAt } = createToken({ fileId, userId, userName, ttlSec });
+    const nowSec = Math.floor(Date.now() / 1000);
+    const effectiveTtl = Math.max(1, (expiresAt || (nowSec + ttlSec)) - nowSec);
+    const url = buildLoolUrl({ fileId, filename, accessToken: token, ttlSec: effectiveTtl, mode });
+    console.log('[WOPI] refresh-token issued', { fid: fileId, uid: userId, ttlSec: effectiveTtl });
+    res.json({ url, access_token: token, accessTokenTtl: effectiveTtl, fileId, filename ,  access_token_ttl: effectiveTtl});
   } catch (e) {
     res.status(500).json({ error: String(e && e.message || e) });
   }
@@ -211,34 +255,23 @@ function wopiAuth(req, res, next) {
   const fileId = req.params.id;
   if (!token) {
     console.warn('[WOPI] 401 missing token for fileId=%s %s %s', fileId, req.method, req.originalUrl);
-    return res.status(401).json({ error: 'invalid or expired token' });
+    return res.status(401).json({ error: 'invalid_token', reason: 'missing' });
   }
-  const ok = validateToken(String(token), String(fileId));
-  if (!ok) {
-    console.warn('[WOPI] 401 invalid/expired token for fileId=%s %s %s', fileId, req.method, req.originalUrl);
-    // Dev fallback: attempt to decode payload and allow if fid matches and not expired
-    try {
-      const parts = String(token).split('.');
-      if (parts.length === 2) {
-        const payload = JSON.parse(base64UrlDecode(parts[0]).toString('utf8'));
-        if (payload && String(payload.fid) === String(fileId) && Date.now() < Number(payload.exp || 0)) {
-          console.warn('[WOPI] accepting unsigned token in dev for fileId=%s', fileId);
-        } else {
-          return res.status(401).json({ error: 'invalid or expired token' });
-        }
-      } else {
-        return res.status(401).json({ error: 'invalid or expired token' });
-      }
-    } catch {
-      return res.status(401).json({ error: 'invalid or expired token' });
-    }
+  const result = verifyTokenAndMatchFile(String(token), String(fileId));
+  if (!result.ok) {
+    console.warn('[WOPI] 401 token rejected for fileId=%s code=%s %s %s', fileId, result.code, req.method, req.originalUrl);
+    return res.status(401).json({ error: 'invalid_token', reason: result.code });
   }
+  // attach token payload for downstream
+  req.wopi = { payload: result.payload };
   try {
     const override = req.get('X-WOPI-Override');
+    const sid = result.payload && result.payload.sid ? String(result.payload.sid) : '';
+    const uid = result.payload && result.payload.uid ? String(result.payload.uid) : '';
     if (override) {
-      console.log('[WOPI] %s %s override=%s lock=%s', req.method, req.path, override, req.get('X-WOPI-Lock') || '');
+      console.log('[WOPI] %s %s override=%s lock=%s fid=%s uid=%s sid=%s', req.method, req.path, override, req.get('X-WOPI-Lock') || '', fileId, uid, sid);
     } else {
-      console.log('[WOPI] %s %s', req.method, req.path);
+      console.log('[WOPI] %s %s fid=%s uid=%s sid=%s', req.method, req.path, fileId, uid, sid);
     }
   } catch {}
   next();
@@ -247,6 +280,7 @@ function wopiAuth(req, res, next) {
 // In-memory WOPI lock store (per fileId)
 // Structure: fileId -> { lock: string, expiresAtMs: number }
 const wopiLocks = new Map();
+
 function getLockRecord(fileId) {
   const now = Date.now();
   const rec = wopiLocks.get(fileId);
@@ -254,6 +288,7 @@ function getLockRecord(fileId) {
   if (rec) wopiLocks.delete(fileId);
   return null;
 }
+
 function setLockRecord(fileId, lock, ttlMs) {
   const ttl = Math.max(5 * 60 * 1000, ttlMs || 30 * 60 * 1000); // default 30m, min 5m
   wopiLocks.set(fileId, { lock, expiresAtMs: Date.now() + ttl });
@@ -266,6 +301,16 @@ app.get('/api/wopi/files/:id', wopiAuth, (req, res) => {
     const filename = filenameFromId(id);
     const filePath = path.join(DOCS_DIR, filename);
     const stat = fs.existsSync(filePath) ? fs.statSync(filePath) : { size: 0 };
+    // Derive user identity from the validated token so Collabora sees a stable user/session
+    let userId = 'user';
+    let userName = 'User';
+    try {
+      const payload = req.wopi && req.wopi.payload;
+      if (payload && typeof payload === 'object') {
+        if (payload.uid) userId = String(payload.uid);
+        if (payload.un) userName = String(payload.un);
+      }
+    } catch {}
     const info = {
       BaseFileName: filename,
       OwnerId: 'owner',
@@ -273,8 +318,8 @@ app.get('/api/wopi/files/:id', wopiAuth, (req, res) => {
       Version: String(stat.mtimeMs || 1),
       SupportsUpdate: true,
       SupportsLocks: true,
-      UserId: 'user',
-      UserFriendlyName: 'User',
+      UserId: userId,
+      UserFriendlyName: userName,
       UserCanWrite: true,
       IsAnonymousUser: false,
     };
@@ -301,6 +346,7 @@ app.get('/api/wopi/files/:id/contents', wopiAuth, (req, res) => {
 // PutFile / contents (save)
 // Accept raw bytes for compatibility with Collabora/CODE
 const rawBody = express.raw({ type: '*/*', limit: '200mb' });
+
 function handlePutFile(req, res) {
   try {
     const id = String(req.params.id);
@@ -323,6 +369,7 @@ function handlePutFile(req, res) {
     return res.status(500).json({ error: String(e && e.message || e) });
   }
 }
+
 app.put('/api/wopi/files/:id/contents', wopiAuth, rawBody, handlePutFile);
 app.post('/api/wopi/files/:id/contents', wopiAuth, rawBody, handlePutFile);
 
@@ -342,8 +389,12 @@ app.post('/api/wopi/files/:id', wopiAuth, (req, res) => {
 
     switch (override) {
       case 'LOCK': {
-        // Be permissive for dev: always set/refresh a lock and return 200
-        const effectiveLock = lock || existing?.lock || 'default-lock';
+        if (existing && existing.lock && lock && existing.lock !== lock) {
+          // conflict
+          res.setHeader('X-WOPI-Lock', existing.lock);
+          return res.status(409).end();
+        }
+        const effectiveLock = lock || (existing && existing.lock) || 'default-lock';
         setLockRecord(fileId, effectiveLock, 30 * 60 * 1000);
         res.setHeader('X-WOPI-Lock', effectiveLock);
         return res.status(200).end();
@@ -358,8 +409,14 @@ app.post('/api/wopi/files/:id', wopiAuth, (req, res) => {
         return res.status(409).end();
       }
       case 'UNLOCK': {
-        // Be permissive for dev: allow unlock even if lock mismatches
-        wopiLocks.delete(fileId);
+        if (existing && existing.lock === lock) {
+          wopiLocks.delete(fileId);
+          res.setHeader('X-WOPI-Lock', lock);
+          return res.status(200).end();
+        }
+        // Be permissive to avoid read-only sessions/popups: best-effort unlock
+        // Accept unlock even if lock is missing or mismatched (common during doc unload)
+        if (existing) wopiLocks.delete(fileId);
         if (lock) res.setHeader('X-WOPI-Lock', lock);
         return res.status(200).end();
       }
@@ -395,20 +452,20 @@ function runRunnerMp(totalUsers) {
     // Ensure Playwright browsers are installed
     const install = spawn('npx', ['--yes', 'playwright', 'install', 'chromium'], { stdio: ['ignore', 'ignore', 'inherit'] });
     install.on('exit', () => {
-    const workers = Math.max(1, Math.min(os.cpus().length, Math.ceil(totalUsers / 50)));
-    const perWorker = Math.ceil(totalUsers / workers);
-    const args = [
-      path.join(__dirname, 'scripts', 'runner-mp.js'),
-      '--total', String(totalUsers),
-      '--workers', String(workers),
-      '--perWorker', String(perWorker),
-      '--pool', String(Math.min(6, workers)),
-      '--contexts', '2',
-      '--pages', '1',
-      '--ramp', '200',
-      '--ready', '240000',
-      '--direct', '1'
-    ];
+      const workers = Math.max(1, Math.min(os.cpus().length, Math.ceil(totalUsers / 50)));
+      const perWorker = Math.ceil(totalUsers / workers);
+      const args = [
+        path.join(__dirname, 'scripts', 'runner-mp.js'),
+        '--total', String(totalUsers),
+        '--workers', String(workers),
+        '--perWorker', String(perWorker),
+        '--pool', String(Math.min(6, workers)),
+        '--contexts', '2',
+        '--pages', '1',
+        '--ramp', '200',
+        '--ready', '240000',
+        '--direct', '1'
+      ];
       const child = fork(path.join(__dirname, 'scripts', 'runner-mp.js'), args.slice(1), { env: { ...process.env }, stdio: ['ignore', 'pipe', 'inherit', 'ipc'] });
       let buf = '';
       let acc = [];
@@ -491,7 +548,9 @@ app.get('/iframe-host', (req, res) => {
                 filename: filename,
                 mode: perm === 'view' ? 'view' : 'edit',
                 apiBase: '/api',
-                refreshLeadMs: 10 * 60 * 1000
+                refreshLeadMs: 10 * 60 * 1000,
+                keepaliveMs: 2 * 60 * 1000, // 2 min keepalive to beat aggressive idle timeouts
+                hardReloadMs: 10 * 60 * 1000
               });
               started = true;
             } catch {}
@@ -517,4 +576,3 @@ app.get('/api/logs', (req, res) => {
 app.listen(PORT, () => {
   console.log(`Server listening on http://localhost:${PORT}`);
 });
-

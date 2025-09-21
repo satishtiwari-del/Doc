@@ -118,6 +118,14 @@ export class LoginComponent {
       const { email, password } = this.loginForm.value;
       this.authService.login(email, password).subscribe({
         next: () => {
+          try {
+            const stored = sessionStorage.getItem('returnUrl');
+            if (stored) {
+              sessionStorage.removeItem('returnUrl');
+              this.router.navigateByUrl(stored);
+              return;
+            }
+          } catch {}
           this.router.navigate(['/']);
         },
         error: (error) => {

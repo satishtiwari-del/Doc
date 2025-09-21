@@ -20,8 +20,8 @@
     <help_tips>false</help_tips>
   </loleaflet>
   <ws>
-    <connection_timeout_secs desc="Websocket idle timeout">600</connection_timeout_secs>
-    <message_timeout_secs desc="Message processing timeout">120</message_timeout_secs>
+    <connection_timeout_secs desc="Websocket idle timeout">1200</connection_timeout_secs>
+    <message_timeout_secs desc="Message processing timeout">300</message_timeout_secs>
     <max_message_kb desc="Max WS message size">5120</max_message_kb>
   </ws>
 <storage desc="WOPI storage config">
@@ -40,13 +40,13 @@
     <proto>http</proto>
   </net>
   <client_limits>
-    <timeout_secs desc="UI/client timeout">180</timeout_secs>
+    <timeout_secs desc="UI/client timeout">900</timeout_secs>
     <max_concurrency desc="Max parallel tile rendering tasks">16</max_concurrency>
     <max_docs desc="Max docs per node (kits)">400</max_docs>
     <max_connections desc="Max connections per node">2000</max_connections>
   </client_limits>
   <per_document>
-    <idle_timeout_secs desc="Close idle docs">300</idle_timeout_secs>
+    <idle_timeout_secs desc="Close idle docs">1800</idle_timeout_secs>
     <autosave_interval_secs desc="Autosave interval">300</autosave_interval_secs>
   </per_document>
   <tile_cache>

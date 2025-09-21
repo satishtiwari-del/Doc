@@ -2,16 +2,6 @@ import {
   Decoration,
   DecorationSet
 } from "./chunk-DKMP3LPG.js";
-import {
-  AllSelection,
-  Fragment,
-  Node,
-  NodeSelection,
-  Plugin,
-  PluginKey,
-  Slice,
-  TextSelection
-} from "./chunk-3FOTMRUO.js";
 import "./chunk-NQKY55TB.js";
 import {
   BIT30,
@@ -59,6 +49,16 @@ import {
   typeListToArraySnapshot,
   unexpectedCase
 } from "./chunk-3P7X54YD.js";
+import {
+  AllSelection,
+  Fragment,
+  Node,
+  NodeSelection,
+  Plugin,
+  PluginKey,
+  Slice,
+  TextSelection
+} from "./chunk-3FOTMRUO.js";
 import "./chunk-WDMUDEB6.js";
 
 // node_modules/lib0/mutex.js

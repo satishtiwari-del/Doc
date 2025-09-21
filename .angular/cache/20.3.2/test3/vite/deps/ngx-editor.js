@@ -1,9 +1,4 @@
 import {
-  Decoration,
-  DecorationSet,
-  EditorView
-} from "./chunk-DKMP3LPG.js";
-import {
   NgxEditorError,
   clamp,
   isNil,
@@ -16,6 +11,11 @@ import {
   uniq,
   wrapInList
 } from "./chunk-SHP7R4LE.js";
+import {
+  Decoration,
+  DecorationSet,
+  EditorView
+} from "./chunk-DKMP3LPG.js";
 import {
   AllSelection,
   DOMParser,

@@ -57,6 +57,7 @@ export class AppComponent implements OnInit {
   ngOnInit() {
     // Initial check for authentication and redirect
     if (!this.authService.isAuthenticated() && !this.router.url.includes('/login')) {
+      try { sessionStorage.setItem('returnUrl', this.router.url); } catch {}
       this.router.navigate(['/login']);
       return;
     }

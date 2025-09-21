@@ -11,6 +11,7 @@ export class RoleGuard implements CanActivate {
 
   canActivate(route: ActivatedRouteSnapshot, state: RouterStateSnapshot): boolean {
     if (!this.authService.isAuthenticated()) {
+      try { sessionStorage.setItem('returnUrl', state.url); } catch {}
       this.router.navigate(['/login']);
       return false;
     }
