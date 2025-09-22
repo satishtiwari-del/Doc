@@ -167,6 +167,7 @@ export class FilePreviewPageComponent implements OnInit {
         const iframeUrl = resp?.url || '';
         console.log('[WOPI] Collabora iframe URL:', iframeUrl);
 
+        
         // this.collaboraUrl = this.sanitizer.bypassSecurityTrustResourceUrl(iframeUrl);
         this.collaboraUrl = this.sanitizer.bypassSecurityTrustResourceUrl(iframeUrl);
         this.startKeepalivePing(); // ✅ Start it immediately after iframe URL is set
@@ -215,6 +216,7 @@ export class FilePreviewPageComponent implements OnInit {
             } catch { }
           };
           startRefresher();
+          this.startKeepalivePing();
         } catch { }
       } catch {
         this.viewMode = 'unsupported';
