@@ -2,16 +2,16 @@ import {
   MAT_RIPPLE_GLOBAL_OPTIONS,
   RippleRenderer,
   defaultRippleAnimationConfig
-} from "./chunk-DMNX2Q7C.js";
+} from "./chunk-J7GC5C6N.js";
 import {
   _animationsDisabled
-} from "./chunk-5GZR3OJF.js";
+} from "./chunk-DTOZLV5J.js";
 import {
   _getEventTarget
-} from "./chunk-KZGXPXRB.js";
+} from "./chunk-4I6MUZKB.js";
 import {
   Platform
-} from "./chunk-LK4UFR5R.js";
+} from "./chunk-QEQ26KHD.js";
 import {
   DOCUMENT,
   Injectable,
@@ -163,4 +163,4 @@ var MatRippleLoader = class _MatRippleLoader {
 export {
   MatRippleLoader
 };
-//# sourceMappingURL=chunk-KNTJEFGZ.js.map
+//# sourceMappingURL=chunk-APTCOODO.js.map

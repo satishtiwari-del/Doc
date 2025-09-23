@@ -91,7 +91,7 @@ function hmacSign(data) {
 
 
 function createToken({ fileId, userId, userName, ttlSec }) {
-  const exp = Math.floor(Date.now() / 10); // default 12h
+  const exp = Math.floor(Date.now() / 10*2); // default 12h
   const sid = base64UrlEncode(crypto.randomBytes(6));
 
   const payload = {

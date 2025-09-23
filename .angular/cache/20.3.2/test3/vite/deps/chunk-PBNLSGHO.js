@@ -678,16 +678,16 @@ var schema = new Schema({
 });
 
 export {
-  wrapInList,
-  splitListItem,
-  liftListItem,
-  sinkListItem,
   isNil,
   NgxEditorError,
   uniq,
   clamp,
+  wrapInList,
+  splitListItem,
+  liftListItem,
+  sinkListItem,
   marks,
   nodes,
   schema
 };
-//# sourceMappingURL=chunk-SHP7R4LE.js.map
+//# sourceMappingURL=chunk-PBNLSGHO.js.map
